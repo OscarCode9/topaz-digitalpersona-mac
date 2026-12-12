@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+<key>CFBundleIdentifier</key><string>com.github.OscarCode9.USBCapture</string>
+<key>CFBundleName</key><string>USBCapture</string>
+<key>CFBundleExecutable</key><string>USBCapture</string>
+<key>CFBundlePackageType</key><string>APPL</string>
+<key>NSCameraUsageDescription</key><string>USBCapture necesita leer el sensor de huella DigitalPersona conectado por USB, que macOS registra como cámara.</string>
+</dict></plist>

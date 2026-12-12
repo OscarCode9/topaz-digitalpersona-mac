@@ -1,0 +1,9 @@
+.build/
+.DS_Store
+*.png
+*.jpg
+*.jpeg
+*.tiff
+*.raw
+*.bmp
+*.log
