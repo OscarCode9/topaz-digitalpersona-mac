@@ -122,8 +122,97 @@ struct SensorFrame {
   }
 }
 
+// Access only on the AVFoundation serial queue. An existing light belongs
+// to another capture. Restore the exact exposure mode on every exit path.
+final class ReaderLight {
+  private let read: (Int32) -> Int32
+  private let set: (Int32, Int32) -> Bool
+  private let close: () -> Void
+  private let lamp: Int32 = 0xf002
+  private let exposure: Int32 = 0x13
+  private var priorMode: Int32?
+  private var ownsLamp = false
+
+  init(
+    read: @escaping (Int32) -> Int32, set: @escaping (Int32, Int32) -> Bool,
+    close: @escaping () -> Void = {}
+  ) {
+    self.read = read
+    self.set = set
+    self.close = close
+  }
+
+  convenience init?() {
+    guard let device = dpOpen() else { return nil }
+    self.init(
+      read: { dpRead(device, $0) }, set: { dpSet(device, $0, $1) },
+      close: { dpClose(device) })
+  }
+
+  func activate() -> Bool {
+    guard priorMode == nil, !ownsLamp, read(lamp) == 0 else { return false }
+    let mode = read(exposure)
+    guard mode >= 0 else { return false }
+    // With automatic exposure the blue light clips the image to white.
+    if mode & 1 != 0 {
+      priorMode = mode
+      guard set(exposure, mode & ~1) else {
+        _ = restore()
+        return false
+      }
+    }
+    ownsLamp = true
+    guard set(lamp, 1) else {
+      _ = restore()
+      return false
+    }
+    return true
+  }
+
+  func restore() -> Bool {
+    if ownsLamp && (set(lamp, 0) || set(lamp, 0)) { ownsLamp = false }
+    if let mode = priorMode, set(exposure, mode) { priorMode = nil }
+    return !ownsLamp && priorMode == nil
+  }
+
+  deinit {
+    _ = restore()
+    close()
+  }
+}
+
 final class FingerprintReader: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
-  let session = AVCaptureSession()
+  private let session = AVCaptureSession()
+  private var light: ReaderLight?
+  private var stopped = false
+  private var paused = false
+  private var readyAfter = 0.0
+
+  // Called on the main thread, including cancellation during startup.
+  func stop() -> Bool {
+    queue.sync {
+      stopped = true
+      let restored = light?.restore() ?? true
+      light = nil
+      if session.isRunning { session.stopRunning() }
+      return restored
+    }
+  }
+
+  func pause() {
+    queue.async {
+      self.paused = true
+      if self.light?.restore() == false { self.failed?(7) }
+    }
+  }
+
+  func resume() {
+    queue.async {
+      self.paused = false
+      self.readyAfter = 0
+    }
+  }
+
   private let queue = DispatchQueue(label: "com.github.OscarCode9.USBCapture.reader")
   private var lastFrame = 0.0
   var receive: ((SensorFrame) -> Void)?
@@ -150,6 +239,7 @@ final class FingerprintReader: NSObject, AVCaptureVideoDataOutputSampleBufferDel
         return
       }
       self.queue.async {
+        guard !self.stopped else { return }
         guard let input = try? AVCaptureDeviceInput(device: device),
           self.session.canAddInput(input)
         else {
@@ -182,7 +272,21 @@ final class FingerprintReader: NSObject, AVCaptureVideoDataOutputSampleBufferDel
     _ output: AVCaptureOutput, didOutput sample: CMSampleBuffer,
     from connection: AVCaptureConnection
   ) {
+    guard !stopped, !paused else { return }
     let now = ProcessInfo.processInfo.systemUptime
+    // Open only after UVC starts delivering frames. Device defaults
+    // are reset by the camera when streaming starts.
+    if readyAfter == 0 {
+      if light == nil { light = ReaderLight() }
+      guard light?.activate() == true else {
+        paused = true
+        failed?(7)
+        return
+      }
+      readyAfter = ProcessInfo.processInfo.systemUptime + 0.55
+      return
+    }
+    guard now >= readyAfter else { return }
     guard now - lastFrame >= 0.1 else { return }
     lastFrame = now
     guard let buffer = CMSampleBufferGetImageBuffer(sample),

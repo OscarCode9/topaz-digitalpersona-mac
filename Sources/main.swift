@@ -32,6 +32,22 @@ if mode == "probe" {
   exit(0)
 }
 
+// Close the USB session on gateway abort, terminal interrupt or app quit.
+var terminationSources = [DispatchSourceSignal]()
+if mode == "check" || mode == "fingerprint" {
+  for sig in [SIGTERM, SIGINT, SIGHUP, SIGPIPE] {
+    signal(sig, SIG_IGN)
+    let source = DispatchSource.makeSignalSource(signal: sig, queue: .main)
+    source.setEventHandler { exit(reader.stop() ? 2 : 7) }
+    source.resume()
+    terminationSources.append(source)
+  }
+  NotificationCenter.default.addObserver(
+    forName: NSApplication.willTerminateNotification,
+    object: nil, queue: .main
+  ) { _ in _ = reader.stop() }
+}
+
 if mode == "check" {
   // Only report aggregate readiness. Never print a frame or a pen coordinate.
   guard tablet.open() else { exit(3) }
@@ -40,17 +56,23 @@ if mode == "check" {
   var pen = 0
   tablet.receive = { if $0 != nil { pen += 1 } }
   tablet.listen()
-  reader.failed = { exit($0) }
+  reader.failed = { code in
+    DispatchQueue.main.async {
+      _ = reader.stop()
+      exit(code)
+    }
+  }
   reader.receive = { frame in
     frames += 1
     if frame.usable { detailed += 1 }
   }
   reader.start()
   RunLoop.main.run(until: Date(timeIntervalSinceNow: 5))
-  reader.session.stopRunning()
+  guard reader.stop() else { exit(7) }
   tablet.close()
   print(
-    "Topaz: \(pen) puntos de contacto. DigitalPersona: \(frames) cuadros, \(detailed) con detalle.")
+    "Topaz: \(pen) puntos de contacto. DigitalPersona: \(frames) cuadros con luz verificada por USB, \(detailed) con detalle."
+  )
   exit(frames == 0 ? 5 : 0)
 }
 
@@ -107,7 +129,7 @@ final class Capture: NSObject, NSWindowDelegate {
       reader.failed = { code in DispatchQueue.main.async { self.finish(code) } }
       reader.start()
       _ = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { _ in
-        if AVCaptureDevice.authorizationStatus(for: .video) == .notDetermined {
+        if self.frozen || AVCaptureDevice.authorizationStatus(for: .video) == .notDetermined {
           self.lastFrame = ProcessInfo.processInfo.systemUptime
         } else if ProcessInfo.processInfo.systemUptime - self.lastFrame > 6 {
           self.finish(5)
@@ -117,6 +139,10 @@ final class Capture: NSObject, NSWindowDelegate {
   }
 
   @objc func reset() {
+    if frozen && !signing {
+      lastFrame = ProcessInfo.processInfo.systemUptime
+      reader.resume()
+    }
     strokes.removeAll()
     lastContact = 0
     pointCount = 0
@@ -128,7 +154,7 @@ final class Capture: NSObject, NSWindowDelegate {
     message.stringValue =
       signing
       ? "Firma con el lápiz sobre la Topaz. Revisa el trazo antes de usarlo."
-      : "Coloca el dedo en el centro del lector y mantenlo quieto. Espera una imagen clara."
+      : "Cuando se encienda la luz azul, coloca el dedo en el centro y mantenlo quieto."
   }
 
   func contact(_ point: CGPoint?) {
@@ -189,6 +215,7 @@ final class Capture: NSObject, NSWindowDelegate {
     goodFrames = frame.usable ? goodFrames + 1 : 0
     if goodFrames >= 4 {
       frozen = true
+      reader.pause()
       use.isEnabled = true
       repeatButton.isEnabled = true
       message.stringValue =
@@ -214,7 +241,7 @@ final class Capture: NSObject, NSWindowDelegate {
   @objc func cancelCapture() { finish(2) }
   func windowWillClose(_ notification: Notification) { finish(2) }
   func finish(_ code: Int32) -> Never {
-    if signing { tablet.close() } else if reader.session.isRunning { reader.session.stopRunning() }
+    if signing { tablet.close() } else if !reader.stop() { exit(7) }
     exit(code)
   }
 }

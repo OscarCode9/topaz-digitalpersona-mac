@@ -14,6 +14,40 @@ struct ReaderTests {
     precondition(point([5, 0xe5, 127, 1, 7, 2, 0, 0]) == CGPoint(x: 255, y: 263))
     precondition(point([5, 0xe5, 0, 2, 7, 2, 0, 0]) == CGPoint(x: 256, y: 263))
 
+    // A busy or unreachable reader must never be overwritten.
+    var controls: [Int32: Int32] = [0xf002: 1, 0x13: 129]
+    var writes = 0
+    var failOn: Int32?
+    let lamp = ReaderLight(
+      read: { controls[$0] ?? -1 },
+      set: { reg, value in
+        writes += 1
+        controls[reg] = value
+        // Simulate an accepted transfer whose acknowledgement was lost.
+        if failOn == reg {
+          failOn = nil
+          return false
+        }
+        return true
+      })
+    precondition(!lamp.activate() && lamp.restore() && writes == 0)
+    controls[0xf002] = 0
+    for reg: Int32 in [0x13, 0xf002] {
+      failOn = reg
+      precondition(!lamp.activate())
+      precondition(controls == [0xf002: 0, 0x13: 129])
+    }
+    for _ in 0..<2 {
+      precondition(lamp.activate() && !lamp.activate())
+      precondition(controls == [0xf002: 1, 0x13: 128])
+      failOn = 0xf002
+      precondition(lamp.restore() && lamp.restore())
+      precondition(controls == [0xf002: 0, 0x13: 129])
+    }
+    controls.removeValue(forKey: 0x13)
+    let countBefore = writes
+    precondition(!lamp.activate() && writes == countBefore)
+
     var value: CVPixelBuffer?
     let format = kCVPixelFormatType_422YpCbCr8_yuvs
     let options = [kCVPixelBufferBytesPerRowAlignmentKey as String: 128] as CFDictionary
